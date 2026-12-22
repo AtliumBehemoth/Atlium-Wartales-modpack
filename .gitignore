@@ -1,0 +1,16 @@
+.venv/
+dist/
+backup/
+python/
+__pycache__/
+state.json
+state.json.moved
+respak.json
+*.new
+hlboot.dat*
+sdlboot.dat*
+*.pak
+*.cdb
+loaded.txt
+last_*.txt
+jit_*.txt

@@ -1,0 +1,2 @@
+# keep files byte for byte (the PowerShell scripts need their BOM and line endings)
+* -text

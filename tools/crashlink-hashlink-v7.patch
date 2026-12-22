@@ -1,0 +1,132 @@
+diff --git a/crashlink/core.py b/crashlink/core.py
+index e717dd1..5ae8d02 100644
+--- a/crashlink/core.py
++++ b/crashlink/core.py
+@@ -84,6 +84,9 @@ def _read_exact(f: BinaryIO | BytesIO, size: int) -> bytes:
+     return data
+ 
+ 
++_HL_VERSION = [5]
++
++
+ def _check_count(f: BinaryIO | BytesIO, count: int, minimum_size: int = 1) -> None:
+     """Reject negative counts and tables larger than the remaining input."""
+     if count < 0:
+@@ -1224,12 +1227,13 @@ class EnumConstruct(Serialisable):
+     Construct of an enum.
+     """
+ 
+-    __slots__ = ("name", "nparams", "params")
++    __slots__ = ("name", "nparams", "params", "pnames")
+ 
+     def __init__(self) -> None:
+         self.name = strRef()
+         self.nparams = VarInt()
+         self.params: List[tIndex] = []
++        self.pnames: List[VarInt] = []  # v7: 1-based string index per param (0 = none)
+ 
+     def deserialise(self, f: BinaryIO | BytesIO) -> "EnumConstruct":
+         self.name.deserialise(f)
+@@ -1237,15 +1241,22 @@ class EnumConstruct(Serialisable):
+         _check_count(f, self.nparams.value)
+         for _ in range(self.nparams.value):
+             self.params.append(tIndex().deserialise(f))
++        if _HL_VERSION[0] >= 7 and self.nparams.value:
++            self.pnames = [VarInt().deserialise(f) for _ in range(self.nparams.value)]
+         return self
+ 
+     def serialise(self) -> bytes:
+         self.nparams.value = len(self.params)
++        pn = b""
++        if _HL_VERSION[0] >= 7 and self.params:
++            names = self.pnames if len(self.pnames) == len(self.params) else [VarInt(0)] * len(self.params)
++            pn = b"".join(v.serialise() for v in names)
+         return b"".join(
+             [
+                 self.name.serialise(),
+                 self.nparams.serialise(),
+                 b"".join([param.serialise() for param in self.params]),
++                pn,
+             ]
+         )
+ 
+@@ -1821,9 +1832,11 @@ class Function(Serialisable):
+         "nassigns",
+         "assigns",
+         "calls",
++        "lname",
+     )
+ 
+     def __init__(self) -> None:
++        self.lname: Optional[VarInt] = None  # v7: 1-based string index of function name
+         self.type = tIndex()
+         self.findex = fIndex()
+         self.nregs = VarInt()
+@@ -1881,6 +1894,8 @@ class Function(Serialisable):
+         self.regs = [tIndex().deserialise(f) for _ in range(self.nregs.value)]
+         ops = self.ops = [Opcode().deserialise(f) for _ in range(self.nops.value)]
+         self.calls = [op.df["fun"] for op in ops if op.op in _SIMPLE_CALLS and "fun" in op.df]
++        if self.version >= 7:
++            self.lname = VarInt().deserialise(f)
+         if self.has_debug:
+             self.debuginfo = DebugInfo().deserialise(f, self.nops.value)
+             if self.version >= 3:
+@@ -1888,7 +1903,10 @@ class Function(Serialisable):
+                 _check_count(f, self.nassigns.value, 2)
+                 self.assigns = []
+                 for _ in range(self.nassigns.value):
+-                    self.assigns.append((strRef().deserialise(f), VarInt().deserialise(f)))
++                    a = (strRef().deserialise(f), VarInt().deserialise(f))
++                    if self.version >= 6:
++                        a = a + (VarInt().deserialise(f),)
++                    self.assigns.append(a)
+         return self
+ 
+     def insert_op(self, code: "Bytecode", idx: int, op: Opcode, debugRef: Optional[fileRef] = None) -> None:
+@@ -1941,6 +1959,8 @@ class Function(Serialisable):
+                 b"".join([encode_op(op) for op in self.ops]),
+             ]
+         )
++        if self.version and self.version >= 7:
++            res += (self.lname if self.lname is not None else VarInt(0)).serialise()
+         if self.has_debug and self.debuginfo:
+             res += self.debuginfo.serialise()
+             if self.version and self.version >= 3:
+@@ -2441,7 +2461,11 @@ class Bytecode(Serialisable):
+             raise MalformedBytecode("Incorrect bytecode magic")
+         self.track_section(f, "version")
+         self.version.deserialise(f, length=1)
++        _HL_VERSION[0] = self.version.value
+         dbg_print(f"with version {self.version.value}... ", end="")
++        if self.version.value >= 7:
++            self.v7_file_size = int.from_bytes(f.read(4), "little")
++            self.v7_build_id = f.read(16)
+         self.track_section(f, "flags")
+         self.flags.deserialise(f)
+         self.has_debug_info = bool(self.flags.value & 1)
+@@ -2727,6 +2751,7 @@ class Bytecode(Serialisable):
+             [
+                 self.magic.serialise(),
+                 self.version.serialise(),
++                (b"\0\0\0\0" + getattr(self, "v7_build_id", b"\0" * 16)) if self.version.value >= 7 else b"",
+                 self.flags.serialise(),
+                 self.nints.serialise(),
+                 self.nfloats.serialise(),
+@@ -2768,6 +2793,8 @@ class Bytecode(Serialisable):
+             res += b"".join([func.serialise(validated=True) for func in self.functions])
+         if self.constants:
+             res += b"".join([constant.serialise() for constant in self.constants])
++        if self.version.value >= 7:
++            res = res[:4] + len(res).to_bytes(4, "little") + res[8:]
+         dbg_print(f"Final size: {hex(len(res))}")
+         dbg_print(f"{(datetime.now() - start_time).total_seconds()}s elapsed.")
+         return res
+@@ -2942,7 +2969,7 @@ class Bytecode(Serialisable):
+                                     nregs + 1,
+                                     f"f@{function.findex.value} Asm register at op {pc}",
+                                 )
+-                        elif opcode_name != "EndTrap" and not 0 <= operand.value < nregs:
++                        elif opcode_name not in ("EndTrap", "Catch") and not 0 <= operand.value < nregs:
+                             index(operand.value, nregs, f"f@{function.findex.value} register at op {pc}")
+                     elif kind == "Regs":
+                         for reg in operand.value:
